@@ -50,16 +50,33 @@ void path_to_host(const char *g, char *out, size_t n)
 }
 
 /* ---------------- handles (files, find, mutex...) ---------------- */
-#define MAXF 256
-typedef struct { int used, kind; HANDLE h; } GH;   /* kind 1 file, 2 find, 3 other */
+#define MAXF 4096
+typedef struct { int used, kind; HANDLE h; } GH;   /* kind 1 file, 2 find */
 static GH ghandles[MAXF];
+static int gh_open, gh_peak;
 
+/* returns 0xffffffff (INVALID_HANDLE_VALUE) when the table is full: that one
+   call fails, the game goes on */
 static u32 gh_new(int kind, HANDLE h)
 {
     for (int i = 4; i < MAXF; i++)
-        if (!ghandles[i].used) { ghandles[i].used = 1; ghandles[i].kind = kind; ghandles[i].h = h; return 0x100 + i * 4; }
-    rt_fatal("out of handles");
-    return 0;
+        if (!ghandles[i].used) {
+            ghandles[i].used = 1; ghandles[i].kind = kind; ghandles[i].h = h;
+            if (++gh_open > gh_peak && (gh_peak = gh_open) % 32 == 0) rt_log("handles: %d open\n", gh_open);
+            return 0x100 + i * 4;
+        }
+    static int warned;
+    if (!warned++) rt_log("handles: table full (%d)\n", MAXF);
+    return 0xffffffffu;
+}
+
+/* threads, mutexes, events: nothing to keep, so no table slot (the game
+   never closes its loader thread's handle - see api_CreateThread) */
+#define PSEUDO_BASE 0x00f00000u
+static u32 pseudo_handle(void)
+{
+    static u32 n;
+    return PSEUDO_BASE + ((n++ & 0xfffff) << 2);
 }
 
 static GH *gh_get(u32 h)
@@ -266,11 +283,16 @@ static void api_GetCurrentThreadId(void) { RET(0x44, 0); }
 static void api_SetThreadPriority(void) { RET(1, 2); }
 
 /* the only thread nhc.exe starts is its resource prefetcher, whose result
-   the main loop polls: run it to completion right here */
+   the main loop polls: run it to completion right here.  The loader closes
+   its handle at its end only if it has been stored already, which it never
+   is when the thread finishes inside CreateThread - so the handle must not
+   take a table slot (it did: the table filled after ~250 loads). */
 static void api_CreateThread(void)
 {
     u32 fn = ARG(2), param = ARG(3), idp = ARG(5);
-    u32 h = gh_new(3, NULL);
+    u32 h = pseudo_handle();
+    static int nthreads;
+    if (++nthreads % 64 == 0) rt_log("loader threads run: %d (files open %d)\n", nthreads, gh_open);
     if (idp) WR32(idp, 0x48);
     guest_call(fn, 1, param);     /* runs below the API's own arguments on the stack */
     RET(h, 6);
@@ -278,8 +300,8 @@ static void api_CreateThread(void)
 static void api_TerminateThread(void) { RET(1, 2); }
 static void api_ExitThread(void) { rt_fatal("ExitThread"); }
 
-static void api_CreateMutexA(void) { RET(gh_new(3, NULL), 3); }
-static void api_CreateEventA(void) { RET(gh_new(3, NULL), 4); }
+static void api_CreateMutexA(void) { RET(pseudo_handle(), 3); }
+static void api_CreateEventA(void) { RET(pseudo_handle(), 4); }
 static void api_SetEvent(void) { RET(1, 1); }
 static void api_ReleaseMutex(void) { RET(1, 1); }
 static void api_WaitForSingleObjectEx(void) { RET(0, 3); }
@@ -292,6 +314,7 @@ static void api_CloseHandle(void)
         if (g->kind == 1 && g->h) CloseHandle(g->h);
         if (g->kind == 2 && g->h) FindClose(g->h);
         g->used = 0;
+        gh_open--;
     }
     RET(1, 1);
 }

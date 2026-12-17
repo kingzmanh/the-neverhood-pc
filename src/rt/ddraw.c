@@ -85,6 +85,8 @@ static Surf *surf_new(int w, int h, u32 caps)
     WR32(s->obj, vt_surf);
     WR32(s->obj + 4, i);
     surfs[i] = s;
+    static int peak;
+    if (i > peak && (peak = i) % 64 == 0) rt_log("ddraw: %d surfaces in use\n", i);
     return s;
 }
 
